@@ -309,7 +309,7 @@ static void advance_cur_logical_clk(struct task_struct *p)
 	}
 }
 
-static u64 calc_time_slice(task_ctx *taskc, struct cpu_ctx *cpuc)
+static u64 calc_time_slice(task_ctx *taskc, struct cpu_ctx *cpuc, u64 now)
 {
 	/*
 	 * Calculate the time slice of @taskc to run on @cpuc.
@@ -356,8 +356,12 @@ static u64 calc_time_slice(task_ctx *taskc, struct cpu_ctx *cpuc)
 		 * to LAVD_SLICE_BOOST_MAX (not infinite) because we want to
 		 * revisit if the task is placed on the best CPU at least
 		 * every LAVD_SLICE_BOOST_MAX interval.
+		 *
+		 * A full boost is not granted if it would delay a waiting
+		 * task, since the system can look lightly loaded while a few
+		 * CPUs are oversubscribed.
 		 */
-		if (can_boost_slice()) {
+		if (can_boost_slice() && !boost_delays_waiter(cpuc, now)) {
 			/*
 			 * Add a bit of bonus so that a task, which takes a
 			 * bit longer than average, can still finish the job.
@@ -955,6 +959,14 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 	task_cpu = scx_bpf_task_cpu(p);
 
 	/*
+	 * Record when @p starts waiting, for boost_delays_waiter(). A
+	 * reenqueued task has been waiting since its first enqueue.
+	 */
+	if (!(enq_flags & SCX_ENQ_REENQ)) {
+		taskc->last_enqueue_clk = scx_bpf_now();
+	}
+
+	/*
 	 * Another CPU may still place the task. A consume's insert stays
 	 * pending until the consuming CPU's dispatch round ends, and a cpu.max
 	 * drain holds a task it has popped from a BTQ until it has moved it
@@ -1375,7 +1387,8 @@ void consume_prev(struct task_struct *prev, task_ctx *taskc_prev, struct cpu_ctx
 	/*
 	 * Refill the time slice.
 	 */
-	scx_bpf_task_set_slice(prev, calc_time_slice(taskc_prev, cpuc));
+	scx_bpf_task_set_slice(prev, calc_time_slice(taskc_prev, cpuc,
+						     scx_bpf_now()));
 
 	/*
 	 * Reset prev task's lock and futex boost count
@@ -1738,7 +1751,7 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 	 * Calculate the task's time slice here,
 	 * as it depends on the system load.
 	 */
-	scx_bpf_task_set_slice(p, calc_time_slice(taskc, cpuc));
+	scx_bpf_task_set_slice(p, calc_time_slice(taskc, cpuc, now));
 
 	/*
 	 * A task released from a cpu.max backlog can still be waiting in a
@@ -1849,10 +1862,16 @@ void BPF_STRUCT_OPS(lavd_tick, struct task_struct *p)
 	}
 
 	/*
-	 * If there is a pinned task on this CPU, shrink its time slice.
+	 * Shrink the time slice if there is a pinned task on this CPU, or if
+	 * a slice boost delays a waiting task while the system is lightly
+	 * loaded. Under high load, a boost is the bounded one for
+	 * latency-critical tasks, so leave it alone.
 	 */
-	if (cpuc->nr_pinned_tasks)
+	if (cpuc->nr_pinned_tasks ||
+	    (test_cpu_flag(cpuc, LAVD_FLAG_SLICE_BOOST) &&
+	     can_boost_slice() && boost_delays_waiter(cpuc, now))) {
 		shrink_slice_at_tick(p, cpuc, now);
+	}
 }
 
 void BPF_STRUCT_OPS(lavd_stopping, struct task_struct *p, bool runnable)
@@ -2254,6 +2273,9 @@ void BPF_STRUCT_OPS(lavd_enable, struct task_struct *p)
 	}
 
 	taskc->svc_time_iwgt = READ_ONCE(cur_svc_time_iwgt);
+
+	/* Start @p's wait clock when it enters this scheduler. */
+	taskc->last_enqueue_clk = scx_bpf_now();
 
 	/*
 	 * Overwrite the task's vtime with the current logical clock, so that
