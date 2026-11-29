@@ -2310,6 +2310,14 @@ void BPF_STRUCT_OPS(lavd_enable, struct task_struct *p)
 	task_ctx *taskc;
 
 	/*
+	 * Cache the task context in p->scx.bpf_priv first, so that this and
+	 * later lookups take a single load. It stays while the task is on
+	 * this scheduler, until scx_task_free_rcu() in lavd_exit_task()
+	 * clears it.
+	 */
+	scx_task_enable(p);
+
+	/*
 	 * Set task's service time to the current, minimum service time.
 	 */
 	taskc = get_task_ctx(p);
