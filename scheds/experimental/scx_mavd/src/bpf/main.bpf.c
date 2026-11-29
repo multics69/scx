@@ -2488,7 +2488,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 		return -ESRCH;
 	}
 
-	taskc = scx_task_alloc(p);
+	taskc = scx_task_alloc(p, args);
 	if (!taskc) {
 		scx_bpf_error("task_ctx_stor first lookup failed");
 		return -ENOMEM;

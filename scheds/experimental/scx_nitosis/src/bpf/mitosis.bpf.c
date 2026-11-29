@@ -1783,13 +1783,14 @@ int scx_urcu_cellmask_reclaim(void *ctx)
 	return scx_urcu_reclaim(&cell_cmask_urcu, &cell_cmask_allocator);
 }
 
-static int init_task_impl(struct task_struct *p, struct cgroup *cgrp)
+static int init_task_impl(struct task_struct *p, struct scx_init_task_args *args,
+			  struct cgroup *cgrp)
 {
 	struct task_ctx *tctx;
 	struct mitosis_topo *t = topo;
 	int ret;
 
-	tctx = scx_task_alloc(p);
+	tctx = scx_task_alloc(p, args);
 	if (!tctx) {
 		scx_bpf_error("task_ctx allocation failure");
 		return -ENOMEM;
@@ -1848,7 +1849,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init_task, struct task_struct *p, struct sc
 		return ret;
 	}
 
-	ret = init_task_impl(p, cgrp);
+	ret = init_task_impl(p, args, cgrp);
 	if (ret) {
 		scx_bpf_error("init_task_impl failed");
 		return ret;

@@ -29,10 +29,38 @@ struct {
 struct scx_allocator scx_task_allocator;
 
 __hidden
-void __arena *scx_task_alloc(struct task_struct *p)
+int scx_task_init(__u64 data_size, __u64 align)
+{
+	return scx_alloc_init(&scx_task_allocator, data_size, align);
+}
+
+__hidden
+void __arena *__scx_task_data(struct task_struct *p)
+{
+	struct scx_task_map_val *mval;
+	__u64 data;
+
+	scx_arena_subprog_init();
+
+	/* 0 unless @p is on this scheduler, see scx_task_alloc() */
+	data = scx_bpf_task_priv(p);
+	if (data)
+		return (void __arena *)data;
+
+	mval = bpf_task_storage_get(&scx_task_map, p, 0, 0);
+	if (unlikely(!mval))
+		return NULL;
+
+	return READ_ONCE(mval->data);
+}
+
+__hidden
+void __arena *__scx_task_alloc(struct task_struct *p, __u64 *priv)
 {
 	struct scx_task_map_val *mval;
 	void __arena *data;
+
+	scx_arena_subprog_init();
 
 	mval = bpf_task_storage_get(&scx_task_map, p, 0,
 				    BPF_LOCAL_STORAGE_GET_F_CREATE);
@@ -51,27 +79,9 @@ void __arena *scx_task_alloc(struct task_struct *p)
 	mval->tptr = (__u64) p;
 	WRITE_ONCE(mval->data, data);
 
+	/* Installed when @p switches to this scheduler */
+	*priv = (__u64)data;
 	return data;
-}
-
-__hidden
-int scx_task_init(__u64 data_size, __u64 align)
-{
-	return scx_alloc_init(&scx_task_allocator, data_size, align);
-}
-
-__hidden
-void __arena *__scx_task_data(struct task_struct *p)
-{
-	struct scx_task_map_val *mval;
-
-	scx_arena_subprog_init();
-
-	mval = bpf_task_storage_get(&scx_task_map, p, 0, 0);
-	if (unlikely(!mval))
-		return NULL;
-
-	return READ_ONCE(mval->data);
 }
 
 __hidden
