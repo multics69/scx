@@ -115,9 +115,19 @@ __get_task_ctx_curcpu(struct task_struct *p, struct cpu_ctx *cpuc)
 	return __find_task_ctx(p, cpuc, false);
 }
 
+/*
+ * On kernels with p->scx.bpf_priv, lavd_enable() caches the context there and
+ * __find_task_ctx() reads it, so pass no cpuc to skip the per-CPU cache. Only
+ * kernels without the field still use the cache.
+ */
+#define has_task_bpf_priv() \
+	bpf_core_field_exists(struct sched_ext_entity___bpf_priv, bpf_priv)
+
 #define get_task_ctx_curcpu(p, cpuc) \
-	((task_ctx *)__get_task_ctx_curcpu((p), (cpuc)))
-#define get_task_ctx(p)	get_task_ctx_curcpu((p), get_cpu_ctx())
+	((task_ctx *)__get_task_ctx_curcpu((p), \
+					   has_task_bpf_priv() ? NULL : (cpuc)))
+#define get_task_ctx(p)	\
+	get_task_ctx_curcpu((p), has_task_bpf_priv() ? NULL : get_cpu_ctx())
 
 static __always_inline task_ctx *find_task_ctx(struct task_struct *p)
 {
