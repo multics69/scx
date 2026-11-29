@@ -3302,7 +3302,7 @@ static s32 p2dq_init_task_impl(struct task_struct *p, struct scx_init_task_args 
 
 	s32 task_cpu = scx_bpf_task_cpu(p);
 
-	taskc = scx_task_alloc(p);
+	taskc = scx_task_alloc(p, args);
 	if (!taskc) {
 		scx_bpf_error("task_ctx allocation failure");
 		return -ENOMEM;
