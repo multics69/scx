@@ -60,18 +60,102 @@ int scx_task_init(__u64 data_size, __u64 align)
 	return scx_alloc_init(&scx_task_allocator, data_size, align);
 }
 
+/*
+ * scx_task_enable() caches @p's data pointer in p->scx.bpf_priv with this
+ * scheduler's tag in the upper 32 bits and the pointer's lower 32 bits below.
+ * The field holds whatever the scheduler owning @p stored, so the tag tells the
+ * lookups whether the value is ours.
+ *
+ * The tag is the scheduler's id from scx_bpf_sched_id() with bit 31 set. Ids
+ * are never reused. An arena pointer is a user space address, whose most
+ * significant bit is always zero. Bit 31 of the tag is the most significant
+ * bit of p->scx.bpf_priv, and setting it to 1 makes the cached value an
+ * invalid user space address, for foolproofing.
+ *
+ * An arena never crosses a 4G boundary, so all its pointers share the same
+ * upper 32 bits, and a lookup rebuilds the pointer from them.
+ *
+ * scx_task_key holds those upper 32 bits with the tag in the lower 32. The
+ * first scx_task_enable() sets it, from ops.enable() where the scheduler is
+ * known, in one store, and it never changes. A lookup that sees it unset falls
+ * back to task storage.
+ *
+ * Bit layouts, with id from scx_bpf_sched_id(), 1 <= id < 2^31:
+ *
+ *   scx_task_key
+ *     63-32  upper 32 bits of the arena's pointers
+ *     31     1, SCX_TASK_TAG_BIT
+ *     30-0   id
+ *
+ *   p->scx.bpf_priv
+ *     63     1, SCX_TASK_TAG_BIT
+ *     62-32  id
+ *     31-0   lower 32 bits of @p's data pointer
+ *
+ * A lookup takes p->scx.bpf_priv when its bits 63-32 equal the key's bits
+ * 31-0, and returns the key's bits 63-32 joined with p->scx.bpf_priv's bits
+ * 31-0.
+ *
+ * Any other nonzero p->scx.bpf_priv was stored by the scheduler that owns @p,
+ * which is not this one, so the lookup returns NULL. A zero p->scx.bpf_priv or
+ * an unset key says nothing about the owner, and the lookup falls back to task
+ * storage.
+ */
+static u64 scx_task_key;
+
+#define SCX_TASK_TAG_BIT	(1U << 31)
+
 __hidden
 void __arena *__scx_task_data(struct task_struct *p)
 {
 	struct scx_task_map_val *mval;
+	u64 key = READ_ONCE(scx_task_key);
+	__u64 data;
 
 	scx_arena_subprog_init();
+
+	data = scx_bpf_task_priv(p);
+	if (key && data) {
+		if ((u32)(data >> 32) == (u32)key)
+			return (void __arena *)((key & ~0xffffffffULL) | (u32)data);
+		/* Set by the scheduler owning @p, which is not this one */
+		return NULL;
+	}
 
 	mval = bpf_task_storage_get(&scx_task_map, p, 0, 0);
 	if (unlikely(!mval))
 		return NULL;
 
 	return READ_ONCE(mval->data);
+}
+
+__hidden
+bool scx_task_enable(struct task_struct *p)
+{
+	struct scx_task_map_val *mval;
+	void __arena *data;
+	u64 key = READ_ONCE(scx_task_key);
+	u64 id;
+
+	scx_arena_subprog_init();
+
+	mval = bpf_task_storage_get(&scx_task_map, p, 0, 0);
+	if (unlikely(!mval))
+		return false;
+
+	data = READ_ONCE(mval->data);
+	if (unlikely(!data))
+		return false;
+
+	if (unlikely(!key)) {
+		id = scx_bpf_sched_id();
+		if (unlikely(!id || id >= SCX_TASK_TAG_BIT))
+			return false;
+		key = ((__u64)data & ~0xffffffffULL) | SCX_TASK_TAG_BIT | (u32)id;
+		WRITE_ONCE(scx_task_key, key);
+	}
+
+	return scx_bpf_task_set_priv(p, (u64)(u32)key << 32 | (u32)(__u64)data);
 }
 
 __hidden
@@ -99,6 +183,9 @@ void scx_task_free(struct task_struct *p)
 
 	scx_arena_subprog_init();
 
+	/* The kernel clears it only after ops.exit_task() */
+	scx_bpf_task_set_priv(p, 0);
+
 	mval = bpf_task_storage_get(&scx_task_map, p, 0, 0);
 	if (unlikely(!mval))
 		return;
@@ -125,6 +212,9 @@ void scx_task_free_rcu(struct task_struct *p)
 	void __arena *data;
 
 	scx_arena_subprog_init();
+
+	/* The kernel clears it only after ops.exit_task() */
+	scx_bpf_task_set_priv(p, 0);
 
 	mval = bpf_task_storage_get(&scx_task_map, p, 0, 0);
 	if (unlikely(!mval))

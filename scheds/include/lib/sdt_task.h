@@ -21,6 +21,18 @@
  */
 void __arena *__scx_task_data(struct task_struct *p);
 void __arena *scx_task_data(struct task_struct *p);
+
+/*
+ * scx_task_enable() stores @p's data pointer in p->scx.bpf_priv, on kernels
+ * that have it, so that the lookups take a single load instead of a task
+ * storage lookup. Call it from ops.enable(). The value stays while @p is on
+ * the scheduler, whatever @p's class, until scx_task_free() or
+ * scx_task_free_rcu() clears it, and the lookups then fall back to task
+ * storage. The cached value carries this scheduler's id, so a lookup of a task
+ * whose field another scheduler set returns NULL.
+ */
+bool scx_task_enable(struct task_struct *p);
+
 int scx_task_init(__u64 data_size, __u64 align);
 void __arena *scx_task_alloc(struct task_struct *p);
 void scx_task_free(struct task_struct *p);
