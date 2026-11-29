@@ -448,6 +448,9 @@ struct cpu_ctx {
 	volatile u32	nr_preempt;
 
 	/*
+	 * WARNING: Only on kernels without p->scx.bpf_priv, which caches the
+	 * context per task instead.
+	 *
 	 * Per-CPU task_ctx lookup cache. Local-only writes/reads, never
 	 * accessed remotely. Used by get_task_ctx_curcpu() / get_task_ctx()
 	 * to skip bpf_task_storage_get() when consecutive ops callbacks
