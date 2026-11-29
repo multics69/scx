@@ -491,6 +491,160 @@ static inline void scx_bpf_task_set_lazy_resched(struct task_struct *p, bool laz
 }
 
 /*
+ * v7.5: Add p->scx.bpf_priv. ops.init_task() sets the value in its args, and
+ * ops.exit_task() gets it back in its args.
+ */
+struct scx_init_task_args___bpf_priv {
+	u64 bpf_priv;
+} __attribute__((preserve_access_index));
+
+struct scx_exit_task_args___bpf_priv {
+	u64 bpf_priv;
+} __attribute__((preserve_access_index));
+
+/* From ops.init_task(), %false on kernels without p->scx.bpf_priv */
+static __always_inline bool
+scx_init_task_args_set_priv(struct scx_init_task_args *args, u64 priv)
+{
+	struct scx_init_task_args___bpf_priv *a = (void *)args;
+
+	if (!bpf_core_field_exists(a->bpf_priv))
+		return false;
+	a->bpf_priv = priv;
+	return true;
+}
+
+/* From ops.exit_task(), 0 on kernels without p->scx.bpf_priv */
+static __always_inline u64
+scx_exit_task_args_priv(const struct scx_exit_task_args *args)
+{
+	const struct scx_exit_task_args___bpf_priv *a = (const void *)args;
+
+	if (bpf_core_field_exists(a->bpf_priv))
+		return a->bpf_priv;
+	return 0;
+}
+
+struct sched_ext_entity___bpf_priv {
+	u64 bpf_priv;
+	u32 bpf_priv_seq;
+	u32 bpf_priv_sched_id;
+} __attribute__((preserve_access_index));
+
+u64 scx_bpf_sched_id___new(void) __ksym __weak;
+
+/*
+ * Orders the loads before it against those after it. x86 and s390 don't
+ * reorder loads. Elsewhere a fetching atomic, which BPF JITs emit fully
+ * ordered, does.
+ * load_acquire can't be used, as the verifier rejects it on a task pointer
+ * that is trusted on one path and RCU on another.
+ */
+static __always_inline void __scx_smp_rmb(void)
+{
+#if defined(__TARGET_ARCH_x86) || defined(__TARGET_ARCH_s390)
+	barrier();
+#else
+	volatile u64 v = 0;
+	u64 r;
+
+	/* Use the result, or clang may emit the unordered non-fetching add */
+	r = __sync_fetch_and_add(&v, 0);
+	asm volatile("" :: "r"(r));
+#endif
+}
+
+/*
+ * p->scx.bpf_priv if it belongs to the calling scheduler, 0 otherwise or on
+ * kernels without it. The kernel updates the value, the low 32 bits of its
+ * owner's id and a sequence count together. Read them all with the count even
+ * and unchanged.
+ *
+ * The caller's id is cached in a static shared by all programs in the BPF
+ * object, so the object must not attach more than one scheduler at a time.
+ * Like scx_bpf_sched_id(), only programs that can call scx kfuncs may use it.
+ */
+static __always_inline u64 scx_bpf_task_priv(const struct task_struct *p)
+{
+	struct sched_ext_entity___bpf_priv *scx = (void *)&p->scx;
+	static u64 own_id __scx_read_mostly;
+	u32 seq, id;
+	u64 priv;
+
+	if (!bpf_core_field_exists(scx->bpf_priv_seq) ||
+	    !bpf_ksym_exists(scx_bpf_sched_id___new))
+		return 0;
+
+	seq = READ_ONCE(scx->bpf_priv_seq);
+	if (seq & 1)
+		return 0;
+	__scx_smp_rmb();
+	id = READ_ONCE(scx->bpf_priv_sched_id);
+	if (unlikely(id != (u32)own_id)) {
+		u64 cur;
+
+		if (!id)
+			return 0;
+		/*
+		 * Unset on first use, stale if this object is detached and
+		 * attached again
+		 */
+		cur = scx_bpf_sched_id___new();
+		if (cur != own_id)
+			own_id = cur;
+		if (id != (u32)cur)
+			return 0;
+	}
+	priv = READ_ONCE(scx->bpf_priv);
+	__scx_smp_rmb();
+	if (READ_ONCE(scx->bpf_priv_seq) != seq)
+		return 0;
+	return priv;
+}
+
+/*
+ * v7.5: Add scx_bpf_sched_id(). Ids start at 1, increase monotonically and are
+ * never reused. 0 means no scheduler, including on kernels without the kfunc.
+ */
+static inline u64 scx_bpf_sched_id(void)
+{
+	if (bpf_ksym_exists(scx_bpf_sched_id___new))
+		return scx_bpf_sched_id___new();
+	return 0;
+}
+
+struct scx_sched___task_id {
+	u64 id;
+} __attribute__((preserve_access_index));
+
+struct sched_ext_entity___task_id {
+	struct scx_sched___task_id *sched;
+} __attribute__((preserve_access_index));
+
+/*
+ * Id of the scheduler that owns @p, see scx_bpf_sched_id(), 0 if none. A
+ * scheduler owns @p from after its ops.init_task() until @p leaves it, whether
+ * or not @p is in the ext class. Unless @p's rq lock or pi_lock is held, @p may
+ * move to another scheduler right after.
+ */
+static __always_inline u64 scx_task_sched_id(const struct task_struct *p)
+{
+	struct sched_ext_entity___task_id *scx = (void *)&p->scx;
+	struct scx_sched___task_id *sch;
+	u64 id;
+
+	if (!bpf_ksym_exists(scx_bpf_sched_id___new))
+		return 0;
+
+	/* Sleepable programs aren't in an RCU read section */
+	bpf_rcu_read_lock();
+	sch = READ_ONCE(scx->sched);
+	id = sch ? sch->id : 0;
+	bpf_rcu_read_unlock();
+	return id;
+}
+
+/*
  * v7.1: New scx_bpf_dsq_reenq() that allows re-enqueues on more DSQs. This
  * will eventually deprecate scx_bpf_reenqueue_local().
  */
